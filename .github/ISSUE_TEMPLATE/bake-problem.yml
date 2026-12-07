@@ -1,0 +1,62 @@
+name: A bake fails or looks wrong
+description: Render stops with an error, never finishes, or the baked light is wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting. This add-on was tested on one machine only, so the details below matter.
+
+        Before you post, please read "Logs, and when a bake fails" in the package's README (`BakeryAMD\README.md`).
+        Problems with Bakery itself on an NVIDIA card, or with ZLUDA outside Bakery, belong to those projects.
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and AMD driver version
+      description: Every graphics device in the machine, built-in graphics included.
+      placeholder: Radeon RX 7900 XTX, Adrenalin 25.6.3, no built-in graphics
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Windows, Unity and Bakery versions, and the render pipeline
+      placeholder: Windows 11, Unity 2022.3.22f1, Bakery 1.98, Built-in
+    validations:
+      required: true
+  - type: input
+    id: package
+    attributes:
+      label: Which package
+      description: The release you downloaded, or "built from source" with the commit.
+      placeholder: v1.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: >-
+        Which lights the scene uses, the Bakery settings that are not default, and what you saw: the error text,
+        a bake that never ends, or a picture of the wrong light.
+    validations:
+      required: true
+  - type: textarea
+    id: checkgpus
+    attributes:
+      label: Output of Tools > Bakery AMD > Check GPUs
+      description: Run the menu item in Unity and paste the block it writes to the console.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: launcher.log from a bake with full logs
+      description: >-
+        Set `keep_logs=all` in `<project>\BakeryAMD\launch\launch.ini`, bake once more, and paste
+        `<project>\BakeryAMD\logs\launcher.log`. The log contains folder paths from your machine, which may show
+        your Windows user name: replace them if you want to keep them private.
+      render: text
+    validations:
+      required: false

@@ -1,0 +1,40 @@
+name: It works on my machine
+description: Tell others that a bake worked on a card, driver or version that is not on the tested list.
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The add-on was tested on one machine only. A short report of a setup where it bakes correctly helps the next
+        person decide whether to try it.
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and AMD driver version
+      description: Every graphics device in the machine, built-in graphics included.
+      placeholder: Radeon RX 7800 XT, Adrenalin 25.6.3, plus Ryzen built-in graphics
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Windows, Unity and Bakery versions, and the render pipeline
+      placeholder: Windows 11, Unity 2022.3.22f1, Bakery 1.98, Built-in
+    validations:
+      required: true
+  - type: input
+    id: package
+    attributes:
+      label: Which package
+      placeholder: v1.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you baked
+      description: >-
+        The kinds of light in the scene, the Bakery settings that are not default, roughly how long the bake took,
+        and anything you had to change to make it work (for example a graphics card chosen in `launch.ini`).
+    validations:
+      required: true

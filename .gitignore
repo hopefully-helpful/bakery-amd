@@ -1,0 +1,8 @@
+# The two pinned downloads, unpacked (see BUILD.md)
+third_party/
+# Build output of tools/native/build.sh
+tools/native/bin/
+# The package and its zip, written by tools/dropin/dropin.py package
+package/
+__pycache__/
+*.zip
