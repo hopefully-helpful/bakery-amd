@@ -1,5 +1,12 @@
 # Bakery on an AMD Radeon
 
+Version v1.0.1. Changes since v1.0:
+
+- Fixed: "Render Selected Groups" could bake black areas. It happened where a selected group's surfaces could see an
+  object of a group that was not selected and had no finished colour lightmap, which is always so for a MonoSH group.
+  If you baked selected groups with v1.0, update (see Install) and bake them again.
+- This README: corrected what it says about light colours, spot lights and light probes.
+
 ## What this is
 
 Bakery's GPU programs (its tracer `ftrace.exe` and its helpers) are written for NVIDIA's CUDA, so on a Radeon they stop
@@ -140,11 +147,44 @@ of running translated GPU code; none happened in any test bake. Let Windows reco
 device, and bake again. Windows records each reset in its System event log (event 4101). Several resets within a minute
 can crash Windows, so do not keep retrying a bake that resets the driver.
 
+The test machine blue-screened once (DPC watchdog, 0x133) during a bake of a large project with four other Unity editors
+open. The cause was never found and it has not happened again. As a precaution, close other Unity editors before a bake.
+
 ## A note on light colours
 
-Bakery's "Match lightmapped to real-time" button converts a light's colour twice on any card, NVIDIA included, so a
-matched light bakes darker than Unity's real-time light. Keep your project's light values as they are; a bake here then
-matches the same project's NVIDIA bake.
+Bakery's "Match lightmapped to real-time" button converts a light's colour twice only when Unity's linear light intensity
+setting (`GraphicsSettings.lightsUseLinearIntensity`) is off. A coloured light then bakes darker than Unity's. With the
+setting on, Match copies the colour and strength correctly. This is Bakery's behaviour on any card.
+
+To see which one your project has, select a light with a Bakery Point Light or Bakery Direct Light component. The
+component says either "Project is using linear light intensity. This is nice." or "Warning: project is not set up to use
+linear light intensity." The button beside that text changes the setting for the whole project, so do not press it only
+to bake: it can change how bright every light looks.
+
+## Spot lights
+
+Bakery has two kinds of spot, both set on its Bakery Point Light component: a light with a round cookie picture, which is
+what the Match button makes of a Unity spot light, and the Cone type. Both were checked on the test machine in a small
+scene. The Cone's light follows Bakery's own formula and the cookie lands where Bakery's own program puts it, but neither
+looks the same as a Unity spot:
+
+- In the middle of the spot both are within 3 % of Unity's brightness.
+- Towards the edge Bakery's light fades earlier. In the test, half the brightness was reached 1.66 m from the middle with
+  Unity, 1.42 m with Match's cookie and 0.87 m with the Cone type at inner angle 0.
+
+Match's cookie is the closer of the two. A patterned cookie comes out the right way round, with its edges bent and pulled
+in compared with Unity's. No bake from an NVIDIA card was available to compare with.
+
+## Render Selected Groups
+
+It works since v1.0.1. In the test scene the selected group came out practically the same as in a full Render (median
+difference 0.05 %), and the lightmaps of the other groups were left unchanged. On any card, a selected bake gets no
+bounced light from a neighbouring group that has no finished colour lightmap, which is always so for a MonoSH group.
+Use the full Render when you need that bounce.
+
+Do one normal Render with the group set up before you use Render Selected Groups on it. On any card, a group that was
+never part of a normal Render is baked correctly, but Bakery does not add its lightmap to the scene's list, so the
+group's objects show another lightmap.
 
 ## Uninstall
 
@@ -159,14 +199,14 @@ The ZLUDA compile cache outside the project (see above) may be deleted too.
 ## Proven, and not proven
 
 Proven on the test machine: the sun (directional light), legacy-falloff omni point lights, bounced light, MonoSH
-directional lightmaps, light probes, the OpenImageDenoise denoiser, a test scene, and a whole project of a full game
-level's size, which baked in about 18 minutes.
+directional lightmaps, the OpenImageDenoise denoiser, a test scene, and a whole project of a full game level's size,
+which baked in about 18 minutes. In a small test scene: spot lights and Render Selected Groups, as described above.
 
 Known not to work: cubemap cookies and IES profiles on point lights. The stand-in replaces every cubemap lookup in the
 tracer with a constant 1.0, so the cookie or profile is ignored and the light's shape is not baked.
 
-Not judged: spot lights, other cookies, the sky light, light meshes and emissive surfaces. They may run, but nobody has
-checked that their light is correct.
+Not judged: light probes ran and their file was written, but their light was never compared with a reference. The sky
+light, light meshes and emissive surfaces may run, but nobody has checked that their light is correct.
 
 Choosing the graphics card: proven only on the one-card test machine, where index 0 bakes and a missing index 1 stops
 the bake at once with its message. How ZLUDA orders and picks devices on a machine with two AMD GPUs is taken from

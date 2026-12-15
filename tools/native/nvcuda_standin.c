@@ -34,6 +34,8 @@
  *   STI_LOOPNOP=<N>             (experiment, off by default; ignored with STI_TRAP) fix mode, Megakernel_* entries:
  *                               STI_TRAP's loop-header counters (STI_TRAP_HDRS applies) with a neutral trip: past N the
  *                               thread adds 1 to the module's `sti_trap_n`, resets its counter and carries on; no sync/read
+ *   STI_TEXNULL=off             fix mode: leave bindless texture fetches unguarded (default on: a fetch through a null
+ *                               handle gives 0 in every destination instead of reaching the hardware; texnull= in the log)
  * Occupancy rule (cuOccupancyMaxActiveBlocksPerMultiprocessor[WithFlags]): call the real one; on NOT_SUPPORTED answer
  * max(1, 2048/blockSize) (0 if blockSize > 1024) and log it. cuOccupancyMaxPotentialBlockSize[WithFlags]: same rule,
  * answer blockSize min(256, limit), minGridSize (2048/blockSize) * SM count.
@@ -94,6 +96,7 @@ static uint64_t g_clock_step; /* STI_CLOCK: 0 = %clock64 -> 0 (default) */
 static int g_grid_cap, g_grid_smem; /* STI_GRID_CAP, STI_GRID_SMEM */
 static unsigned g_trap_n;           /* STI_TRAP: 0 = off */
 static unsigned g_loopnop;          /* STI_LOOPNOP: 0 = off */
+static int g_texnull = 1;           /* STI_TEXNULL: 0 = off */
 static const char *g_trap_regs;     /* STI_TRAP_REGS */
 static CUresult (*r_CtxSync)(void);
 static CUresult (*r_DtoH)(void *, uint64_t, size_t);
@@ -249,8 +252,12 @@ static char *rewrite_generic(const char *s, int zero, int *count) {
  *                             of an unrelated f32 register (megakernel light outputs: alpha 1.0 stored as 0x3F2A etc.;
  *                             addHalf multiplies by alpha -> sun+point = sun + 1.8x point, arcs). Renaming the OptiX
  *                             `{.reg .f16 %t; ..}` temporaries per block changed nothing (byte-identical output)
+ *   tex.* {d..}, [%rd, {..}] with %rd a texture object handle (still a register after rewrite_texreg)
+ *                             -> %rd == 0 ? every d = 0 : the same fetch (exact for a valid handle; STI_TEXNULL=off
+ *                             leaves it). Bakery's texgi reads the handle of a hit's lightmap from OptiX's texture header
+ *                             table; a lightmap with no GI source has no texture object there
  * Expansions are `{ .reg ...; ... }` blocks with uniquely named temporaries; a guard `@p` is put on every instruction. */
-enum { FX_GENERIC, FX_BFIND, FX_BFIND_SA, FX_SLCT, FX_VMINMAX, FX_CVT, FX_LANEMASK, FX_CLOCK, FX_TEXCUBE, FX_TEXREG, FX_CG, FX_ST16, FX_LEFT, FX_N };
+enum { FX_GENERIC, FX_BFIND, FX_BFIND_SA, FX_SLCT, FX_VMINMAX, FX_CVT, FX_LANEMASK, FX_CLOCK, FX_TEXCUBE, FX_TEXREG, FX_CG, FX_ST16, FX_TEXNULL, FX_LEFT, FX_N };
 typedef struct { char *p; size_t n, cap; } Buf;
 
 static void bput(Buf *b, const char *s, size_t n) {
@@ -365,6 +372,35 @@ static void fix_line(Buf *b, const char *ln, size_t len, int *cnt, int *tmp) {
                 return;
             }
         }
+        cnt[FX_LEFT]++;
+    }
+    if (!fam && g_texnull && !strncmp(op, "tex.", 4) && strstr(s + ol, "[%")) {
+        /* bindless fetch -> null-handle guard (see the header). `@p` is folded into both tests: the null predicate would
+         * be undefined where p is false. Forms other than `tex.G[.vN].DT.CT {d..}|d, [%rd, ..]` count as left */
+        char oc[128], *q[8], dst[512], *d[4], *h = strstr(s + ol, "[%") + 1, hr[128];
+        strcpy(oc, op);
+        int nq = split_dots(oc, q), nd = 0, n = ++cnt[FX_TEXNULL];
+        const char *dt = nq >= 4 ? q[nq - 2] : "", *zero = !strcmp(dt, "f32") ? "0f00000000" : "0";
+        size_t hl = strcspn(h, " \t,]"), dl = (h - 1) - (s + ol);
+        int want = nq == 5 && !strcmp(q[2], "v4") ? 4 : nq == 5 && !strcmp(q[2], "v2") ? 2 : nq == 4 ? 1 : 0;
+        if (want && hl < sizeof hr && dl < sizeof dst && !strchr(s + ol, '|') &&
+            (!strcmp(dt, "f32") || !strcmp(dt, "s32") || !strcmp(dt, "u32"))) {
+            memcpy(hr, h, hl); hr[hl] = 0;
+            memcpy(dst, s + ol, dl); dst[dl] = 0;
+            char *v = strtok(dst, "{}, \t");
+            for (; v && nd < 4; v = strtok(NULL, "{}, \t")) d[nd++] = v;
+            if (nd == want && !v) {
+                char pg[64] = "";   /* guard `@p ` / `@!p ` as a setp operand: `p` / `!p` */
+                if (*guard) snprintf(pg, sizeof pg, "%.*s", (int)strcspn(guard + 1, " "), guard + 1);
+                bput(b, line, ind);
+                bprintf(b, "{ .reg .pred %%sti_n%d, %%sti_h%d; setp.eq%s.u64 %%sti_n%d, %s, 0%s%s; setp.ne%s.u64 %%sti_h%d, %s, 0%s%s;",
+                        n, n, *pg ? ".and" : "", n, hr, *pg ? ", " : "", pg, *pg ? ".and" : "", n, hr, *pg ? ", " : "", pg);
+                for (int k = 0; k < nd; k++) bprintf(b, " @%%sti_n%d mov.%s %s, %s;", n, dt, d[k], zero);
+                bprintf(b, " @%%sti_h%d %.*s }%s", n, (int)(semi + 1 - s), s, semi + 1);
+                return;
+            }
+        }
+        cnt[FX_TEXNULL]--;
         cnt[FX_LEFT]++;
     }
     if (!fam) { bput(b, ln, len); return; }
@@ -910,9 +946,9 @@ static int fix_load(const char *api, CUmodule *module, const void *image, CUresu
         snprintf(entry, sizeof entry, "%.*s", (int)(k < 90 ? k : 90), e);
     }
     logf_("%s(image=%p) mod#%d image=%s cc=%d ptx_variants=%d picked=sm%d len=%zu entry=%s fix: generic=%d bfind=%d "
-          "bfind_shiftamt=%d slct=%d vminmax=%d cvt_order=%d lanemask=%d clock=%d texcube=%d texreg=%d cg=%d st16=%d left=%d", api, image, no, kind, cc, nptx,
+          "bfind_shiftamt=%d slct=%d vminmax=%d cvt_order=%d lanemask=%d clock=%d texcube=%d texreg=%d cg=%d st16=%d texnull=%d left=%d", api, image, no, kind, cc, nptx,
           sm, strlen(fixed), entry, c[FX_GENERIC], c[FX_BFIND], c[FX_BFIND_SA], c[FX_SLCT], c[FX_VMINMAX], c[FX_CVT],
-          c[FX_LANEMASK], c[FX_CLOCK], c[FX_TEXCUBE], c[FX_TEXREG], c[FX_CG], c[FX_ST16], c[FX_LEFT]);
+          c[FX_LANEMASK], c[FX_CLOCK], c[FX_TEXCUBE], c[FX_TEXREG], c[FX_CG], c[FX_ST16], c[FX_TEXNULL], c[FX_LEFT]);
     dump_ptx(no, sm, "fix", fixed);
     CUmodule m;
     CUresult r = load_text(no, fixed, &m);
@@ -1430,6 +1466,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     g_trap_regs = getenv("STI_TRAP_REGS");
     const char *ln = getenv("STI_LOOPNOP");
     g_loopnop = ln ? (unsigned)strtoul(ln, NULL, 0) : 0;
+    const char *tn = getenv("STI_TEXNULL");
+    g_texnull = !tn || strcmp(tn, "off");
     if (lp && *lp) {
         g_log = _wfopen(lp, L"ab");
         if (!g_log) {   /* one stderr line: the log was asked for and will not exist */

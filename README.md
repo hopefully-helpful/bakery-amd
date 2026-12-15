@@ -18,9 +18,10 @@ Required:
 - a Unity 2022.3 project with Bakery 1.98 already imported
 
 Tested, on one machine only: a Radeon RX 7900 XTX (the only graphics card in it), AMD Adrenalin 25.6.3, Windows 11,
-Unity 2022.3.22f1 with the Built-in render pipeline, Bakery 1.98. On it the sun, point lights, bounced light,
-directional (MonoSH) lightmaps, light probes and the OpenImageDenoise denoiser bake correctly, in a small test scene
-and in a whole game level.
+Unity 2022.3.22f1 with the Built-in render pipeline, Bakery 1.98. On it the sun, point lights with Bakery's default
+falloff, bounced light, directional (MonoSH) lightmaps and the OpenImageDenoise denoiser bake correctly, in small test
+scenes and in a whole game level. Spot lights and "Render Selected Groups" were checked in a small test scene and work
+too, with the notes under Limits.
 
 Only documented, not tested:
 
@@ -33,14 +34,20 @@ Only documented, not tested:
 
 - Bakery's RTX mode must be off, and the denoiser must be OpenImageDenoise or none. The other tracers and denoisers
   need NVIDIA's own libraries. The add-on stops a bake with a clear message if one of them is selected.
-- Cookies and IES profiles on point lights do not work: the light bakes without its shape.
-- The sky light, spot lights, other cookies, light meshes and emissive surfaces may run, but nobody has checked
-  that their light is correct.
+- Version v1.0 could bake black areas with "Render Selected Groups". This is fixed in v1.0.1: if you have v1.0, update
+  and bake those groups again. The package's README says when it happened.
+- Spot lights do not look the same as Unity's. Bakery's own formulas make a spot that is smaller or softer towards its
+  edge than a Unity spot with the same values; the add-on bakes what those formulas give.
+- Cubemap cookies and IES profiles on point lights do not work: the light bakes without its shape.
+- Light probes ran in test bakes, but their light was never compared with a reference.
+- The sky light, light meshes and emissive surfaces may run, but nobody has checked that their light is correct.
 - The project folder's path must be plain ASCII and short. Bakery itself fails from a path with other letters.
-- Light colours: Bakery's "Match lightmapped to real-time" button converts a light's colour twice on any card, NVIDIA
-  included, so a matched light bakes darker than Unity's real-time light. That is Bakery's behaviour, not this
-  add-on's; a bake here matches the same project's NVIDIA bake.
-- Running translated GPU code can, in principle, reset the display driver. It did not happen in any test bake.
+- Light colours: in a project where Unity's linear light intensity setting is off, Bakery's "Match lightmapped to
+  real-time" button converts a light's colour twice, so a coloured light bakes darker than Unity's. With the setting on,
+  Match copies the colour correctly. This is Bakery's behaviour on any card, not this add-on's.
+- Running translated GPU code can, in principle, reset the display driver. It did not happen in any test bake. The test
+  machine did blue-screen once (DPC watchdog, 0x133) during a bake of a large project with four other Unity editors open.
+  The cause was never found and it has not happened again. As a precaution, close other Unity editors before a bake.
 
 The package's own README, [tools/dropin/README.md](tools/dropin/README.md), has the details of each of these.
 

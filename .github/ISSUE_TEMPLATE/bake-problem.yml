@@ -29,7 +29,7 @@ body:
     attributes:
       label: Which package
       description: The release you downloaded, or "built from source" with the commit.
-      placeholder: v1.0
+      placeholder: v1.0.1
     validations:
       required: true
   - type: textarea
