@@ -36,6 +36,12 @@
  *                               thread adds 1 to the module's `sti_trap_n`, resets its counter and carries on; no sync/read
  *   STI_TEXNULL=off             fix mode: leave bindless texture fetches unguarded (default on: a fetch through a null
  *                               handle gives 0 in every destination instead of reaching the hardware; texnull= in the log)
+ *   STI_RNMALPHA=off            fix mode: leave the alpha lane of Bakery's RNM light passes and of its light mesh passes without SH
+ *                               as it is (default on: where it is provably 1.0 the store writes the literal half 0x3C00;
+ *                               rnmalpha= in the log)
+ *   STI_CUBE=off                fix mode: no cube textures (default on: a 1-level cube array is kept as a 3D array of 6 slices
+ *                               and tex.cube becomes face selection + tex.3d, see the mipmapped-array section; cube3d= in the
+ *                               log). off: the create fails with 801 and tex.cube gives 1.0 (texcube= in the log)
  * Occupancy rule (cuOccupancyMaxActiveBlocksPerMultiprocessor[WithFlags]): call the real one; on NOT_SUPPORTED answer
  * max(1, 2048/blockSize) (0 if blockSize > 1024) and log it. cuOccupancyMaxPotentialBlockSize[WithFlags]: same rule,
  * answer blockSize min(256, limit), minGridSize (2048/blockSize) * SM count.
@@ -44,7 +50,9 @@
  * NOT_SUPPORTED -> CUDA_SUCCESS (object leaked). cuTexRefSetAddress[_v2]: bytes 0 (ZLUDA: INVALID_VALUE) ->
  * the real call with bytes = rest of the allocation (cuMemGetAddressRange). cuMipmappedArrayCreate: NOT_SUPPORTED
  * with 1 level -> a cuArray3DCreate_v2 array behind a stand-in handle (GetLevel/Destroy/TexRef/TexObject translated).
- * cuMemcpy3D[Async]_v2: NOT_SUPPORTED with Depth 1 -> the same copy as cuMemcpy2D[Async]_v2.
+ * A cube (flag 4, Depth 6) -> a plain w x h x 6 3D array, its texture object clamped and normalized (STI_CUBE).
+ * cuMemcpy3D[Async]_v2: NOT_SUPPORTED with Depth 1 -> the same copy as cuMemcpy2D[Async]_v2; async and from or into a
+ * cube -> cuStreamSynchronize + cuMemcpy3D_v2.
  */
 #include <windows.h>
 #include <errno.h>
@@ -97,6 +105,10 @@ static int g_grid_cap, g_grid_smem; /* STI_GRID_CAP, STI_GRID_SMEM */
 static unsigned g_trap_n;           /* STI_TRAP: 0 = off */
 static unsigned g_loopnop;          /* STI_LOOPNOP: 0 = off */
 static int g_texnull = 1;           /* STI_TEXNULL: 0 = off */
+static int g_rnmalpha = 1;          /* STI_RNMALPHA: 0 = off */
+static int g_cube = 1;              /* STI_CUBE: 0 = off */
+static int g_cube_seen;             /* a cube array exists or existed: tex.cube is rewritten to the lookup (under g_cs) */
+static int g_cube_ones;             /* a tex.cube was rewritten to 1.0: no cube may be created any more (under g_cs) */
 static const char *g_trap_regs;     /* STI_TRAP_REGS */
 static CUresult (*r_CtxSync)(void);
 static CUresult (*r_DtoH)(void *, uint64_t, size_t);
@@ -243,7 +255,11 @@ static char *rewrite_generic(const char *s, int zero, int *count) {
  *                             (`setp.gt.u64 p, clock, entryClock + const_Global[104]`), which then never fires
  *   tex.cube.v4.f32.f32 {d0..d3}, [t, {...}]   NOT exact: d0..d3 = 1.0. ZLUDA's parser has no tex.cube (module_*.log
  *                             "Unrecognized statement", entry dropped); in the point-light megakernels it samples the
- *                             light's cubemap/IES projection (texture header table), a branch omni lights never take
+ *                             light's cubemap/IES projection (texture header table), a branch omni lights never take.
+ *                             This text only while the process has created no cube array (or with STI_CUBE=off)
+ *   tex.cube.v4.f32.f32 {d0..d3}, [%rd, {x,y,z[,pad]}]   once a cube array was created -> CUDA's face selection and tex.3d
+ *                             at (u, v, (face + 0.5) / 6) of the 6-slice 3D array; %rd == 0 -> d0..d3 = 0. Exact inside a
+ *                             face; within half a texel of a face edge linear filtering clamps to the face (cube_lookup)
  *   tex.* {..}, [%rd, {..}] with %rd = mov.u64 of a .texref   -> [texref, {..}] (exact; rewrite_texreg)
  *   ld/st[.ss].cg              -> ld/st.volatile[.ss] (stronger: .cg = cache in L2 only, so a value another block wrote
  *                             is seen; .volatile = no cached copy at all; Trbvh build)
@@ -256,8 +272,13 @@ static char *rewrite_generic(const char *s, int zero, int *count) {
  *                             -> %rd == 0 ? every d = 0 : the same fetch (exact for a valid handle; STI_TEXNULL=off
  *                             leaves it). Bakery's texgi reads the handle of a hit's lightmap from OptiX's texture header
  *                             table; a lightmap with no GI source has no texture object there
+ *   st.v4.u16 [a], {x,y,z,r} with r = half(1.0)   -> the same store with a temporary set to 15360 (0x3C00) in the store's
+ *                             own block (exact; rewrite_rnmalpha; STI_RNMALPHA=off leaves it). RNM light megakernels, and
+ *                             those of ftrace's passes arealight, arealightdir, texarealight, texarealightdir (HDR alone):
+ *                             r is converted two blocks before the stores and on ZLUDA held garbage there on unlit
+ *                             texels, also after the split above; `add` then spilled those texels into the final map
  * Expansions are `{ .reg ...; ... }` blocks with uniquely named temporaries; a guard `@p` is put on every instruction. */
-enum { FX_GENERIC, FX_BFIND, FX_BFIND_SA, FX_SLCT, FX_VMINMAX, FX_CVT, FX_LANEMASK, FX_CLOCK, FX_TEXCUBE, FX_TEXREG, FX_CG, FX_ST16, FX_TEXNULL, FX_LEFT, FX_N };
+enum { FX_GENERIC, FX_BFIND, FX_BFIND_SA, FX_SLCT, FX_VMINMAX, FX_CVT, FX_LANEMASK, FX_CLOCK, FX_TEXCUBE, FX_TEXREG, FX_CG, FX_ST16, FX_TEXNULL, FX_RNMALPHA, FX_CUBE3D, FX_LEFT, FX_N };
 typedef struct { char *p; size_t n, cap; } Buf;
 
 static void bput(Buf *b, const char *s, size_t n) {
@@ -294,6 +315,81 @@ static int split_dots(char *buf, char **part) {
         s = d + 1;
     }
     return n;
+}
+
+/* the comma-separated operands of the next `{..}` at or after *at (in place); returns the count, 0 if none or over max */
+static int brace_ops(char **at, char **v, int max) {
+    char *o = strchr(*at, '{'), *c = o ? strchr(o, '}') : NULL;
+    int n = 0;
+    if (!c) return 0;
+    *c = 0;
+    *at = c + 1;
+    for (char *t = strtok(o + 1, ", \t"); t; t = strtok(NULL, ", \t")) {
+        if (n == max) return 0;
+        v[n++] = t;
+    }
+    return n;
+}
+
+/* 1: tex.cube becomes the lookup; 0: it becomes 1.0, and from here on cube creation is refused */
+static int cube_seen(void) {
+    EnterCriticalSection(&g_cs);
+    int seen = g_cube_seen;
+    if (!seen) g_cube_ones = 1;
+    LeaveCriticalSection(&g_cs);
+    return seen;
+}
+
+/* tex.cube.v4.f32.f32 {d0..d3}, [%rd, {x,y,z[,pad]}] on a cube kept as a 3D array (slice = face). `ops`: the text after the
+ * opcode; pg: the guard as a setp operand ("" = none). Major axis = largest |.|, x before y before z on a tie; with ma its
+ * value: +X 0 (-z,-y), -X 1 (z,-y), +Y 2 (x,z), -Y 3 (x,-z), +Z 4 (x,-y), -Z 5 (-x,-y) = (sc,tc); u,v = (sc,tc / |ma| + 1) / 2.
+ * The coordinates are complete before the first destination is written (they may be the same registers). Returns 0, with
+ * nothing written, for another operand form. */
+static int cube_lookup(Buf *b, const char *ops, const char *g, const char *pg, int t) {
+    char buf[1024], *at = buf, *d[4], *x[4], *h, *he;
+    if (strlen(ops) >= sizeof buf) return 0;
+    strcpy(buf, ops);
+    if (brace_ops(&at, d, 4) != 4 || !(h = strchr(at, '['))) return 0;
+    h += 1 + strspn(h + 1, " \t");
+    he = h + strcspn(h, " \t,");
+    if (*h != '%' || !*he) return 0;
+    at = he + 1;
+    *he = 0;
+    if (brace_ops(&at, x, 4) < 3) return 0;
+    const char *a = *pg ? ".and" : "", *c = *pg ? ", " : "";
+    bprintf(b, "{ .reg .f32 %%sti_c%d_<16>; .reg .pred %%sti_q%d_<6>;", t, t);
+#define C(n) "%%sti_c%d_" #n
+#define Q(n) "%%sti_q%d_" #n
+    /* 1..3 = |x|,|y|,|z|; q1 = x is major, q2 = y before z; 5 = ma, 6 = |ma|, q3 = ma < 0 */
+    bprintf(b, " %sabs.f32 " C(1) ", %s; %sabs.f32 " C(2) ", %s; %sabs.f32 " C(3) ", %s; %smax.f32 " C(4) ", " C(2) ", " C(3) ";",
+            g, t, x[0], g, t, x[1], g, t, x[2], g, t, t, t);
+    bprintf(b, " %ssetp.ge.f32 " Q(1) ", " C(1) ", " C(4) "; %ssetp.ge.f32 " Q(2) ", " C(2) ", " C(3) ";", g, t, t, t, g, t, t, t);
+    bprintf(b, " %sselp.f32 " C(5) ", %s, %s, " Q(2) "; %sselp.f32 " C(5) ", %s, " C(5) ", " Q(1) "; %sabs.f32 " C(6) ", " C(5)
+               "; %ssetp.lt.f32 " Q(3) ", " C(5) ", 0f00000000;", g, t, x[1], x[2], t, g, t, x[0], t, t, g, t, t, g, t, t);
+    /* 7..9 = -x,-y,-z; 10 = sc, 11 = tc */
+    bprintf(b, " %sneg.f32 " C(7) ", %s; %sneg.f32 " C(8) ", %s; %sneg.f32 " C(9) ", %s;", g, t, x[0], g, t, x[1], g, t, x[2]);
+    bprintf(b, " %sselp.f32 " C(10) ", " C(7) ", %s, " Q(3) "; %sselp.f32 " C(10) ", %s, " C(10) ", " Q(2) "; %sselp.f32 " C(12)
+               ", %s, " C(9) ", " Q(3) "; %sselp.f32 " C(10) ", " C(12) ", " C(10) ", " Q(1) ";",
+            g, t, t, x[0], t, g, t, x[0], t, t, g, t, x[2], t, t, g, t, t, t, t);
+    bprintf(b, " %sselp.f32 " C(11) ", " C(9) ", %s, " Q(3) "; %sselp.f32 " C(11) ", " C(11) ", " C(8) ", " Q(2) "; %sselp.f32 "
+               C(11) ", " C(8) ", " C(11) ", " Q(1) ";", g, t, t, x[2], t, g, t, t, t, t, g, t, t, t, t);
+    /* 12 = u, 13 = v */
+    for (int k = 0; k < 2; k++)
+        bprintf(b, " %sdiv.rn.f32 %%sti_c%d_%d, %%sti_c%d_%d, " C(6) "; %sadd.f32 %%sti_c%d_%d, %%sti_c%d_%d, 0f3F800000; "
+                   "%smul.f32 %%sti_c%d_%d, %%sti_c%d_%d, 0f3F000000;", g, t, 12 + k, t, 10 + k, t, g, t, 12 + k, t, 12 + k,
+                g, t, 12 + k, t, 12 + k);
+    /* 14 = w = (face + 0.5) / 6, face = 0|2|4 + (ma < 0); 15 = 0.5 or 1.5 */
+    bprintf(b, " %sselp.f32 " C(14) ", 0f40000000, 0f40800000, " Q(2) "; %sselp.f32 " C(14) ", 0f00000000, " C(14) ", " Q(1)
+               "; %sselp.f32 " C(15) ", 0f3FC00000, 0f3F000000, " Q(3) "; %sadd.f32 " C(14) ", " C(14) ", " C(15)
+               "; %sdiv.rn.f32 " C(14) ", " C(14) ", 0f40C00000;", g, t, t, g, t, t, t, g, t, t, g, t, t, t, g, t, t);
+    /* q4 = null handle, q5 = valid one, the guard folded in (as in the texnull rewrite) */
+    bprintf(b, " setp.eq%s.u64 " Q(4) ", %s, 0%s%s; setp.ne%s.u64 " Q(5) ", %s, 0%s%s;", a, t, h, c, pg, a, t, h, c, pg);
+    for (int k = 0; k < 4; k++) bprintf(b, " @" Q(4) " mov.f32 %s, 0f00000000;", t, d[k]);
+    bprintf(b, " @" Q(5) " tex.3d.v4.f32.f32 {%s, %s, %s, %s}, [%s, {" C(12) ", " C(13) ", " C(14) ", " C(14) "}]; }",
+            t, d[0], d[1], d[2], d[3], h, t, t, t, t);
+#undef C
+#undef Q
+    return 1;
 }
 
 /* rewrite one line (without its '\n'); appends to b */
@@ -404,6 +500,18 @@ static void fix_line(Buf *b, const char *ln, size_t len, int *cnt, int *tmp) {
         cnt[FX_LEFT]++;
     }
     if (!fam) { bput(b, ln, len); return; }
+    if (fam == 6 && cube_seen()) {
+        char ops[1024], pg[64] = "";
+        size_t n = semi - (s + ol), at = b->n;
+        if (*guard) snprintf(pg, sizeof pg, "%.*s", (int)strcspn(guard + 1, " "), guard + 1);
+        if (n < sizeof ops) {
+            memcpy(ops, s + ol, n); ops[n] = 0;
+            bput(b, line, ind);
+            if (cube_lookup(b, ops, guard, pg, ++*tmp)) { bput(b, semi + 1, strlen(semi + 1)); cnt[FX_CUBE3D]++; return; }
+            b->n = at;   /* another operand form: the 1.0 text below */
+            b->p[at] = 0;
+        }
+    }
     /* operands */
     int na = 0;
     for (char *a = s + ol; a < semi && na < 5;) {
@@ -589,13 +697,105 @@ static char *rewrite_texreg(const char *s, int *cnt, int *left) {
     return b.p;
 }
 
-/* generic(), the texref-register rewrite, then the per-line rewrites. Returns malloc'd text; cnt[FX_N] = counts. */
+/* the line defining register r when the module has exactly one definition of it, else NULL. An occurrence is a use in a
+ * `[..]`, after a ',' outside a leading `{d0, d1, ..}` destination group, or anywhere in a store; all else is a definition */
+static const char *single_def(const char *s, const char *r) {
+    const char *def = NULL;
+    size_t k = strlen(r);
+    for (const char *p = strstr(s, r); p; p = strstr(p + k, r)) {
+        if ((p[k] >= '0' && p[k] <= '9') || (p[k] >= 'a' && p[k] <= 'z') || p[k] == '_' || p[k] == '$') continue;
+        const char *l = p, *q = p, *o;
+        while (l > s && l[-1] != '\n') l--;
+        while (*l == ' ' || *l == '\t') l++;
+        while (q > l && (q[-1] == ' ' || q[-1] == '\t')) q--;
+        if (!strncmp(l, "st.", 3)) continue;
+        o = l + strcspn(l, " \t\n");                       /* first operand, when the line is not a `{..}` block */
+        while (*o == ' ' || *o == '\t') o++;
+        int use = q > l && (q[-1] == ',' || q[-1] == '[');
+        if (*l != '{' && *o == '{') use = memchr(l, '[', p - l) != NULL;
+        if (use) continue;
+        if (def) return NULL;
+        def = l;
+    }
+    return def;
+}
+
+/* offset in const_BufferHeaderTable of the buffer a store address points into (add.s64 a, <ld.const of the entry>, ..); -1 */
+static int buffer_of(const char *s, const char *a) {
+    char x[2][128];
+    const char *d = single_def(s, a);
+    int off;
+    if (!d || sscanf(d, "add.s64 %*[^,], %127[^, \t], %127[^; \t]", x[0], x[1]) != 2) return -1;
+    for (int i = 0; i < 2; i++)
+        if (*x[i] == '%' && (d = single_def(s, x[i])) != NULL &&
+            sscanf(d, "ld.const.u64 %*[^,], [const_BufferHeaderTable+%d]", &off) == 1) return off;
+    return -1;
+}
+
+/* r = half(1.0): one definition, the conversion of an f32 register whose one definition is mov.f32 1.0 */
+static int is_half_one(const char *s, const char *r) {
+    char f[128], d[128], v[32];
+    const char *l = single_def(s, r);
+    if (!l || sscanf(l, "{ .reg .f16 %%t; cvt.f16.f32.rn %%t, %127[^; \t]; mov.b16 %127[^, \t], %%t;", f, d) != 2 || strcmp(d, r)) return 0;
+    l = single_def(s, f);
+    return l && sscanf(l, "mov.f32 %*[^,], %31[^; \t]", v) == 1 && !strcmp(v, "0f3F800000");
+}
+
+/* ftrace's pass is a light mesh in mode None or Dominant direction: argv[1] of this process, from its command line. */
+static int is_arealight_pass(void) {
+    static const wchar_t *const pass[] = {L"arealight", L"arealightdir", L"texarealight", L"texarealightdir"};
+    const wchar_t *c = GetCommandLineW();
+    if (*c == L'"') { c = wcschr(c + 1, L'"'); if (!c) return 0; c++; }   /* argv[0] */
+    else c += wcscspn(c, L" \t");
+    c += wcsspn(c, L" \t\"");
+    size_t n = wcscspn(c, L" \t\"");
+    for (int i = 0; i < 4; i++)
+        if (n == wcslen(pass[i]) && !wcsncmp(c, pass[i], n)) return 1;
+    return 0;
+}
+
+/* Alpha of Bakery's RNM light passes and of its light mesh passes without SH (see the header). The megakernel has no buffer names (image_RNM2 is an entry of
+ * const_BufferHeaderTable), so the gate is the program's shape: a megakernel whose st.v4.u16 stores reach exactly 4
+ * buffers, HDR + RNM0..2 (no RNM: 1 or 2; SH: 5 or more; addSH: 4, its alpha is computed). Light meshes reach HDR alone, as sun,
+ * sky, points and AO do (same code, alpha right there), so for them it is 1 buffer and the pass' name. An address that cannot be
+ * traced -> module unchanged. Runs before the per-line rewrites, which split the store inside the block written here. */
+static char *rewrite_rnmalpha(const char *s, int *cnt) {
+    int bufs[4], nb = 0;
+    char a[128], x[3][128], r[128];
+    if (!g_rnmalpha || !strstr(s, ".entry Megakernel_")) return strdup(s);
+#define RNM_ST "st.v4.u16 [%127[^] \t+]], { %127[^, \t], %127[^, \t], %127[^, \t], %127[^}, \t] }"
+    for (const char *p = strstr(s, "st.v4.u16"); p; p = strstr(p + 9, "st.v4.u16")) {
+        int o = sscanf(p, RNM_ST, a, x[0], x[1], x[2], r) == 5 ? buffer_of(s, a) : -1, i = 0;
+        while (i < nb && bufs[i] != o) i++;
+        if (o < 0 || i == 4) return strdup(s);
+        if (i == nb) bufs[nb++] = o;
+    }
+    if (nb != 4 && !(nb == 1 && is_arealight_pass())) return strdup(s);
+    Buf b = {0};
+    bput(&b, "", 0);
+    for (const char *l = s; *l;) {
+        size_t n = strcspn(l, "\n"), ind = strspn(l, " \t");
+        if (!strncmp(l + ind, "st.v4.u16", 9) && sscanf(l + ind, RNM_ST, a, x[0], x[1], x[2], r) == 5 && is_half_one(s, r)) {
+            int t = ++*cnt;
+            bput(&b, l, ind);
+            bprintf(&b, "{ .reg .b16 %%sti_a%d; mov.u16 %%sti_a%d, 15360; st.v4.u16 [%s], {%s, %s, %s, %%sti_a%d}; }", t, t, a,
+                    x[0], x[1], x[2], t);
+        } else bput(&b, l, n);
+        if (l[n]) bput(&b, "\n", 1);
+        l += n + (l[n] ? 1 : 0);
+    }
+    return b.p;
+}
+
+/* generic(), the texref-register rewrite, the RNM alpha rewrite, then the per-line rewrites. Returns malloc'd text; cnt[FX_N] = counts. */
 static char *fix_ptx(const char *s, int *cnt) {
     int tmp = 0;
     memset(cnt, 0, FX_N * sizeof *cnt);
     char *g0 = rewrite_generic(s, 0, &cnt[FX_GENERIC]);
-    char *g = rewrite_texreg(g0, &cnt[FX_TEXREG], &cnt[FX_LEFT]);
+    char *g1 = rewrite_texreg(g0, &cnt[FX_TEXREG], &cnt[FX_LEFT]);
     free(g0);
+    char *g = rewrite_rnmalpha(g1, &cnt[FX_RNMALPHA]);
+    free(g1);
     Buf b = {0};
     bput(&b, "", 0);
     for (const char *l = g; *l;) {
@@ -946,9 +1146,10 @@ static int fix_load(const char *api, CUmodule *module, const void *image, CUresu
         snprintf(entry, sizeof entry, "%.*s", (int)(k < 90 ? k : 90), e);
     }
     logf_("%s(image=%p) mod#%d image=%s cc=%d ptx_variants=%d picked=sm%d len=%zu entry=%s fix: generic=%d bfind=%d "
-          "bfind_shiftamt=%d slct=%d vminmax=%d cvt_order=%d lanemask=%d clock=%d texcube=%d texreg=%d cg=%d st16=%d texnull=%d left=%d", api, image, no, kind, cc, nptx,
+          "bfind_shiftamt=%d slct=%d vminmax=%d cvt_order=%d lanemask=%d clock=%d texcube=%d texreg=%d cg=%d st16=%d texnull=%d rnmalpha=%d cube3d=%d%s left=%d", api, image, no, kind, cc, nptx,
           sm, strlen(fixed), entry, c[FX_GENERIC], c[FX_BFIND], c[FX_BFIND_SA], c[FX_SLCT], c[FX_VMINMAX], c[FX_CVT],
-          c[FX_LANEMASK], c[FX_CLOCK], c[FX_TEXCUBE], c[FX_TEXREG], c[FX_CG], c[FX_ST16], c[FX_TEXNULL], c[FX_LEFT]);
+          c[FX_LANEMASK], c[FX_CLOCK], c[FX_TEXCUBE], c[FX_TEXREG], c[FX_CG], c[FX_ST16], c[FX_TEXNULL], c[FX_RNMALPHA], c[FX_CUBE3D],
+          g_cube ? "" : "(STI_CUBE=off)", c[FX_LEFT]);
     dump_ptx(no, sm, "fix", fixed);
     CUmodule m;
     CUresult r = load_text(no, fixed, &m);
@@ -1312,9 +1513,12 @@ STI_API CUresult cuTexRefSetAddress(size_t *off, CUtexref t, unsigned dptr, unsi
  * OptiX then asserts in MAccess.cpp m_pitchedLinear). A 1-level mipmapped array is a plain CUDA array: on NOT_SUPPORTED
  * with numMipmapLevels == 1 the array comes from cuArray3DCreate_v2 (same descriptor) behind a handle in a static pool.
  * For such handles: GetLevel(0) -> the array, Destroy -> cuArrayDestroy, cuTexRefSetMipmappedArray -> cuTexRefSetArray,
- * cuTexObjectCreate with resType MIPMAPPED_ARRAY -> resType ARRAY. Every other handle goes to the real call. */
+ * cuTexObjectCreate with resType MIPMAPPED_ARRAY -> resType ARRAY. Every other handle goes to the real call.
+ * Cube (descriptor flag 4, Depth 6; fix mode, STI_CUBE): cuArray3DCreate_v2 refuses the flag too, so the array is a plain
+ * w x h x 6 3D array with slice = face, filled by cuMemcpy3D_v2, and fix_line turns tex.cube into a lookup in it. tex.cube
+ * became 1.0 in every module loaded before the process' first cube: after such a module a cube create is refused. */
 typedef void *CUarray;
-typedef struct { CUarray arr; int used; } MipArr;
+typedef struct { CUarray arr; int used, cube; } MipArr;
 #define NMIP 1024
 static MipArr g_mip[NMIP];
 static CUresult (*r_MipCreate)(void **, const void *, unsigned);
@@ -1330,22 +1534,45 @@ static MipArr *our_mip(void *h) {
     return (char *)h >= (char *)g_mip && (char *)h < (char *)(g_mip + NMIP) && ((MipArr *)h)->used ? (MipArr *)h : NULL;
 }
 
+/* CUDA_ARRAY3D_DESCRIPTOR */
+typedef struct { size_t Width, Height, Depth; int Format; unsigned NumChannels, Flags; } Arr3D;
+
+static int is_cube_arr(CUarray a) {
+    for (int i = 0; a && i < NMIP; i++) if (g_mip[i].used && g_mip[i].cube && g_mip[i].arr == a) return 1;
+    return 0;
+}
+
+/* The 3D array of a cube. g_cs is held throughout, so no module gets the 1.0 text between the test and the mark. */
+static CUresult cube_create(CUarray *pa, const Arr3D *desc) {
+    Arr3D d = *desc;
+    d.Flags &= ~4u; /* CUDA_ARRAY3D_CUBEMAP */
+    EnterCriticalSection(&g_cs);
+    CUresult r = g_cube_ones ? CUDA_ERROR_NOT_SUPPORTED : r_Array3DCreate2(pa, &d);
+    if (r == CUDA_SUCCESS) g_cube_seen = 1;
+    logf_("cube %zux%zu format 0x%x channels %u flags 0x%x: %s%d", d.Width, d.Height, d.Format, d.NumChannels, desc->Flags,
+          g_cube_ones ? "refused, a module with tex.cube = 1.0 is already loaded -> " : "cuArray3DCreate_v2 w x h x 6 real=", r);
+    LeaveCriticalSection(&g_cs);
+    return r;
+}
+
 STI_API CUresult cuMipmappedArrayCreate(void **ph, const void *desc, unsigned levels) {
     CUresult r = r_MipCreate(ph, desc, levels);
     if (r != CUDA_ERROR_NOT_SUPPORTED || levels != 1) {
         logf_("cuMipmappedArrayCreate(levels=%u) real=%d", levels, r);
         return r;
     }
+    const Arr3D *ad = desc;
+    int cube = g_cube && g_mode == 3 && (ad->Flags & 4) && !(ad->Flags & 1) && ad->Depth == 6; /* flag 1 = layered */
     MipArr *m = NULL;
     EnterCriticalSection(&g_cs);
     for (int i = 0; i < NMIP && !m; i++)
-        if (!g_mip[i].used) { m = &g_mip[i]; m->used = 1; }
+        if (!g_mip[i].used) { m = &g_mip[i]; m->used = 1; m->cube = cube; }
     LeaveCriticalSection(&g_cs);
-    CUresult ra = m ? r_Array3DCreate2(&m->arr, desc) : CUDA_ERROR_NOT_SUPPORTED;
+    CUresult ra = !m ? CUDA_ERROR_NOT_SUPPORTED : cube ? cube_create(&m->arr, ad) : r_Array3DCreate2(&m->arr, desc);
     if (m && ra != CUDA_SUCCESS) m->used = 0;
     if (ra == CUDA_SUCCESS) *ph = m;
-    logf_("cuMipmappedArrayCreate(levels=1) real=%d action=cuArray3DCreate_v2 real=%d array=%p handle=%p", r, ra,
-          m ? m->arr : NULL, (void *)m);
+    logf_("cuMipmappedArrayCreate(levels=1) real=%d action=%s%d array=%p handle=%p", r,
+          cube ? "cube (line above) -> " : "cuArray3DCreate_v2 real=", ra, m ? m->arr : NULL, (void *)m);
     return ra == CUDA_SUCCESS ? CUDA_SUCCESS : r;
 }
 
@@ -1376,6 +1603,10 @@ STI_API CUresult cuTexRefSetMipmappedArray(CUtexref t, void *h, unsigned flags) 
     return r;
 }
 
+/* CUDA_TEXTURE_DESC */
+typedef struct { int addressMode[3], filterMode; unsigned flags, maxAnisotropy; int mipmapFilterMode;
+                 float mipmapLevelBias, minMipmapLevelClamp, maxMipmapLevelClamp, borderColor[4]; int reserved[12]; } TexDesc;
+
 /* CUDA_RESOURCE_DESC: resType at 0, res union (hArray / hMipmappedArray first) at 8, 128 bytes, flags after */
 typedef struct { int resType; int pad_; void *h; char rest[120]; unsigned flags; } ResDesc;
 
@@ -1386,6 +1617,19 @@ STI_API CUresult cuTexObjectCreate(uint64_t *po, const void *rd, const void *td,
     ResDesc c = *d;
     c.resType = 0; /* CU_RESOURCE_TYPE_ARRAY */
     c.h = m->arr;
+    if (m->cube && td) {
+        /* the rewritten lookup passes normalized u, v, w and needs clamping; 0x20 = seamless cubemap, not for a 3D array */
+        TexDesc t = *(const TexDesc *)td;
+        t.addressMode[0] = t.addressMode[1] = t.addressMode[2] = 1; /* CU_TR_ADDRESS_MODE_CLAMP */
+        t.flags = (t.flags & ~0x20u) | 2;                           /* CU_TRSF_NORMALIZED_COORDINATES */
+        CUresult rc = r_TexObjCreate(po, &c, &t, NULL);
+        const TexDesc *o = td;
+        logf_("cuTexObjectCreate(cube %p) stand-in: 3D array %p, asked address=%d,%d,%d filter=%d flags=0x%x aniso=%u "
+              "mipfilter=%d view=%p -> clamp, flags=0x%x, no view real=%d", (void *)m, m->arr, o->addressMode[0],
+              o->addressMode[1], o->addressMode[2], o->filterMode, o->flags, o->maxAnisotropy, o->mipmapFilterMode, vd,
+              t.flags, rc);
+        return rc;
+    }
     CUresult r = r_TexObjCreate(po, &c, td, vd);
     logf_("cuTexObjectCreate(mipmapped %p) stand-in: resType ARRAY %p view=%p real=%d", (void *)m, m->arr, vd, r);
     return r;
@@ -1420,9 +1664,25 @@ static int as_2d(const Memcpy3D *c, Memcpy2D *d) {
     return 1;
 }
 
+/* a copy from or into a cube's 3D array: logged, and kept 3D (dstZ = face). Async 801 -> stream synced, sync copy */
+static int cube_copy(const Memcpy3D *c) {
+    return (c->dstMemoryType == 3 && is_cube_arr(c->dstArray)) || (c->srcMemoryType == 3 && is_cube_arr(c->srcArray));
+}
+static void log_cube_copy(const char *api, const Memcpy3D *c, CUresult r, const char *act, CUresult r2) {
+    logf_("%s(cube, %zu x %zu x %zu, src type %d z %zu pitch %zu height %zu -> dst type %d z %zu) real=%d%s -> %d", api,
+          c->WidthInBytes, c->Height, c->Depth, c->srcMemoryType, c->srcZ, c->srcPitch, c->srcHeight, c->dstMemoryType,
+          c->dstZ, r, act, r2);
+}
+
 STI_API CUresult cuMemcpy3DAsync_v2(const Memcpy3D *c, CUstream s) {
     CUresult r = r_Cp3DAsync2(c, s);
     Memcpy2D d;
+    if (cube_copy(c)) {
+        CUresult rc = r;
+        if (r == CUDA_ERROR_NOT_SUPPORTED && (rc = r_StreamSync(s)) == CUDA_SUCCESS) rc = r_Cp3D2(c);
+        log_cube_copy("cuMemcpy3DAsync_v2", c, r, r == CUDA_ERROR_NOT_SUPPORTED ? " action=cuStreamSynchronize + cuMemcpy3D_v2" : "", rc);
+        return rc;
+    }
     if (r != CUDA_ERROR_NOT_SUPPORTED || !as_2d(c, &d)) return r;
     CUresult r2 = r_Cp2DAsync2(&d, s), rs = CUDA_SUCCESS, r3 = r2;
     if (r2 == CUDA_ERROR_NOT_SUPPORTED) {
@@ -1438,6 +1698,7 @@ STI_API CUresult cuMemcpy3DAsync_v2(const Memcpy3D *c, CUstream s) {
 STI_API CUresult cuMemcpy3D_v2(const Memcpy3D *c) {
     CUresult r = r_Cp3D2(c);
     Memcpy2D d;
+    if (cube_copy(c)) { log_cube_copy("cuMemcpy3D_v2", c, r, "", r); return r; }
     if (r != CUDA_ERROR_NOT_SUPPORTED || !as_2d(c, &d)) return r;
     CUresult r2 = r_Cp2D2(&d);
     logf_("cuMemcpy3D_v2(%zu x %zu x 1, src type %d -> dst type %d) real=%d action=cuMemcpy2D_v2 real=%d",
@@ -1468,6 +1729,10 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     g_loopnop = ln ? (unsigned)strtoul(ln, NULL, 0) : 0;
     const char *tn = getenv("STI_TEXNULL");
     g_texnull = !tn || strcmp(tn, "off");
+    const char *ra = getenv("STI_RNMALPHA");
+    g_rnmalpha = !ra || strcmp(ra, "off");
+    const char *cb = getenv("STI_CUBE");
+    g_cube = !cb || strcmp(cb, "off");
     if (lp && *lp) {
         g_log = _wfopen(lp, L"ab");
         if (!g_log) {   /* one stderr line: the log was asked for and will not exist */

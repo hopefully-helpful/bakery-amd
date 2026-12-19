@@ -55,6 +55,8 @@ TEMPLATE = """# Bakery AMD drop-in launch.ini; read by tracer_launcher.c (keys i
 zluda_names=ftrace,denoiserOIDN
 env=STI_PTX=fix
 env=STI_LOOPNOP=1000000
+# Cubemap lights, IES lights and cubemap skies sample their texture; env=STI_CUBE=off switches that off.
+# Light meshes and RNM light store their coverage value 1.0 as a constant (2.2); env=STI_RNMALPHA=off switches that off.
 # GPU choice: add env=HIP_VISIBLE_DEVICES=<n> (n from Tools > Bakery AMD > Check GPUs); none = ZLUDA's default GPU.
 # keep_logs is the one switch. Quiet by default: keep_logs=failed writes no stand-in log or PTX dumps (no
 # STI_LOG) and sends ZLUDA's trace to NUL (never %TEMP%\\zluda; the trace layer itself is needed to load the stand-in).

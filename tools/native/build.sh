@@ -50,6 +50,8 @@ zluda=$(win "$here/bin/zluda-sti/zluda.exe")
 zluda_names=ftrace,denoiserOIDN
 env=STI_PTX=fix
 env=STI_LOOPNOP=1000000
+# Cubemap lights, IES lights and cubemap skies sample their texture; env=STI_CUBE=off switches that off.
+# Light meshes and RNM light store their coverage value 1.0 as a constant (2.2); env=STI_RNMALPHA=off switches that off.
 env_run=STI_LOG=sti\\sti.log
 env_run=ZLUDA_LOG_DIR=zlog
 EOF
